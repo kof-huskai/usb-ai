@@ -7,6 +7,16 @@ exit /b
 $ErrorActionPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $root = (Get-Location).Path
+# The app's own version and the place it updates itself from
+$global:appVersion = '1.0'
+$global:appRepoRaw = 'https://raw.githubusercontent.com/kof-huskai/usb-ai/main/start.bat'
+$global:selfPath = Join-Path $root 'start.bat'
+if (-not (Test-Path -LiteralPath $global:selfPath)) {
+    # the file was renamed: use the single .bat here that carries this program
+    foreach ($bf in @(Get-ChildItem $root -Filter '*.bat' -ErrorAction SilentlyContinue)) {
+        if ((Get-Content -LiteralPath $bf.FullName -Raw -ErrorAction SilentlyContinue) -match '#PS_START') { $global:selfPath = $bf.FullName; break }
+    }
+}
 
 $mark = [string][char]0x25BA
 $up   = [string][char]0x2191
@@ -712,13 +722,28 @@ function Download-File($url, $dest, $label, $expected, $resume) {
     $last = $t0.AddSeconds(-1)
     $done = [double]$existing
     $detail = ''
+    $readBuf = New-Object byte[] 262144
+    $readTask = $null
     try {
-        $buf = New-Object byte[] 262144
         while ($true) {
-            $n = $in.Read($buf, 0, $buf.Length)
-            if ($n -le 0) { break }
-            $out.Write($buf, 0, $n)
-            $done += $n
+            # Cancel: C or Esc while the transfer runs. The read is done in the background so a
+            # key can be seen between two chunks (a plain Read would block for the whole chunk).
+            if ([Console]::KeyAvailable) {
+                $ck = [Console]::ReadKey($true)
+                if ($ck.Key -eq 'Escape' -or $ck.Key -eq 'C') {
+                    try { $req.Abort() } catch {}
+                    Draw-Loading ($label + '  cancelled') 'the part you got is kept' ($done / [math]::Max(1, $total))
+                    return $false
+                }
+            }
+            if ($null -eq $readTask) { $readTask = $in.ReadAsync($readBuf, 0, $readBuf.Length) }
+            if ($readTask.Wait(150)) {
+                $n = $readTask.Result
+                $readTask = $null
+                if ($n -le 0) { break }
+                $out.Write($readBuf, 0, $n)
+                $done += $n
+            }
             if (((Get-Date) - $last).TotalMilliseconds -ge 60) {
                 $last = Get-Date
                 $secs = [math]::Max(0.1, ($last - $t0).TotalSeconds)
@@ -732,16 +757,66 @@ function Download-File($url, $dest, $label, $expected, $resume) {
                 $tt = '{0:N1}' -f ($total / 1MB)
                 if ($guess -and $done -gt $total) { $tt = '?' }
                 $speed = ($done - $existing) / 1MB / $secs
-                $detail = ('{0:N1} / {1} MB    {2:N1} MB/s' -f ($done / 1MB), $tt, $speed)
+                $detail = ('{0:N1} / {1} MB    {2:N1} MB/s    C = cancel' -f ($done / 1MB), $tt, $speed)
                 Draw-Loading $label $detail $frac
             }
         }
+    } catch {
+        # a cancelled or dropped connection ends the loop; the part on disk stays (resume works)
+        try { $req.Abort() } catch {}
     } finally {
         $out.Close()
         $in.Close()
         $resp.Close()
     }
     Draw-Loading $label ('{0:N1} MB  done' -f ($done / 1MB)) 1
+    return $true
+}
+
+# C or Esc pressed? (consumes the key). Used while unpacking/installing so an update can be cancelled.
+function Test-CancelKey {
+    if (-not [Console]::KeyAvailable) { return $false }
+    $ck = [Console]::ReadKey($true)
+    return ($ck.Key -eq 'Escape' -or $ck.Key -eq 'C')
+}
+# Unpacks a zip file by file so a key press can cancel between two files. $false = cancelled.
+function Expand-ZipCancelable($zipPath, $dest, $label) {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $za = [IO.Compression.ZipFile]::OpenRead($zipPath)
+    try {
+        $cnt = $za.Entries.Count
+        $i = 0
+        foreach ($en in $za.Entries) {
+            if (Test-CancelKey) { return $false }
+            $i++
+            if (($i % 8) -eq 0) { Draw-Loading $label ('please wait   ' + $i + ' / ' + $cnt + '   C = cancel') (0.5 + 0.3 * $i / [math]::Max(1, $cnt)) }
+            $target = Join-Path $dest $en.FullName
+            if ($en.Name -eq '') {
+                [void][IO.Directory]::CreateDirectory($target)
+            } else {
+                $dir = Split-Path -Parent $target
+                if (-not (Test-Path -LiteralPath $dir)) { [void][IO.Directory]::CreateDirectory($dir) }
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($en, $target, $true)
+            }
+        }
+    } finally { $za.Dispose() }
+    return $true
+}
+# Copies every file under $src into $dst, checking the cancel key between files. $false = cancelled.
+function Copy-TreeCancelable($src, $dst, $label) {
+    $files = @(Get-ChildItem -LiteralPath $src -Recurse -File)
+    $i = 0
+    foreach ($f in $files) {
+        if (Test-CancelKey) { return $false }
+        $i++
+        if (($i % 12) -eq 0) { Draw-Loading $label ('please wait   ' + $i + ' / ' + $files.Count + '   C = cancel') (0.95 + 0.04 * $i / [math]::Max(1, $files.Count)) }
+        $rel = $f.FullName.Substring($src.Length).TrimStart('\')
+        $to = Join-Path $dst $rel
+        $dir = Split-Path -Parent $to
+        if (-not (Test-Path -LiteralPath $dir)) { [void][IO.Directory]::CreateDirectory($dir) }
+        [IO.File]::Copy($f.FullName, $to, $true)
+    }
+    return $true
 }
 
 function Update-Llama($latest, $localZip) {
@@ -760,17 +835,34 @@ function Update-Llama($latest, $localZip) {
         } else {
             $global:sz = ''
             Draw-Loading ('Downloading llama.cpp ' + $latest.Tag) 'connecting...' 0
-            Download-File $latest.Url $zip ('Downloading llama.cpp ' + $latest.Tag) $latest.Size $false
+            if (-not (Download-File $latest.Url $zip ('Downloading llama.cpp ' + $latest.Tag) $latest.Size $false)) {
+                # cancelled: the part is kept, the next try continues it
+                Clear-Host
+                $global:sz = ''
+                return
+            }
         }
-        Draw-Loading 'Unpacking' 'please wait' 0.85
+        Draw-Loading 'Unpacking' 'please wait' 0.5
         if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force }
-        Expand-Archive -Path $zip -DestinationPath $tmp -Force
+        if (-not (Expand-ZipCancelable $zip $tmp 'Unpacking')) {
+            # cancelled: nothing installed, the downloaded zip is kept for the next try
+            foreach ($d in @($tmp)) { if (Test-Path $d) { Remove-Item $d -Recurse -Force -ErrorAction SilentlyContinue } }
+            Clear-Host
+            $global:sz = ''
+            return
+        }
         $exeFile = Get-ChildItem $tmp -Recurse -Filter 'llama-server.exe' | Select-Object -First 1
         if (-not $exeFile) { throw 'llama-server.exe was not found in the zip.' }
         Draw-Loading 'Installing' 'replacing the old llama.cpp' 0.95
         foreach ($d in @($new, $old)) { if (Test-Path $d) { Remove-Item $d -Recurse -Force } }
         New-Item -ItemType Directory -Path $new | Out-Null
-        Copy-Item -Path (Join-Path $exeFile.DirectoryName '*') -Destination $new -Recurse -Force
+        if (-not (Copy-TreeCancelable $exeFile.DirectoryName $new 'Installing')) {
+            # cancelled: the new folder is thrown away; the old llama.cpp is untouched
+            if (Test-Path $new) { Remove-Item $new -Recurse -Force -ErrorAction SilentlyContinue }
+            Clear-Host
+            $global:sz = ''
+            return
+        }
         if (Test-Path (Join-Path $root 'llama')) { Rename-Item -Path (Join-Path $root 'llama') -NewName 'llama.old' }
         Rename-Item -Path $new -NewName 'llama'
         if (Test-Path $old) { Remove-Item $old -Recurse -Force }
@@ -795,6 +887,67 @@ function Update-Llama($latest, $localZip) {
     # wipe the whole screen so the next screen starts clean
     Clear-Host
     $global:sz = ''
+}
+
+# --- the app updates itself from the GitHub repo (start.bat) ---
+# Reads the version line of the file on the repo, compares it with this one, and replaces
+# start.bat (with a backup) after the user says yes.
+function Get-AppLatest {
+    if (-not (Get-Online)) { return $null }
+    try {
+        $r = Invoke-WebRequest -Uri $global:appRepoRaw -UseBasicParsing -TimeoutSec 8 -Headers $ghHeaders @netArgs
+        $txt = $r.Content
+        if ($txt -is [byte[]]) { $txt = [Text.Encoding]::UTF8.GetString($txt) }
+        $txt = [string]$txt
+        if ($txt.IndexOf('#PS_START') -lt 0) { return $null }
+        $ver = ''
+        $m = [regex]::Match($txt, "\`$global:appVersion = '([^']+)'")
+        if ($m.Success) { $ver = $m.Groups[1].Value }
+        return [pscustomobject]@{ Ver = $ver; Text = $txt }
+    } catch { return $null }
+}
+function Update-App($force) {
+    $latest = Get-AppLatest
+    if (-not $latest) {
+        if ($force) { Show-Notice @('Could not reach GitHub.', 'No internet, or the repo is not reachable.') 'Yellow' }
+        return $false
+    }
+    $cur = $global:appVersion
+    $isNew = $false
+    if ($latest.Ver -and ([version]$latest.Ver -gt [version]$cur)) { $isNew = $true }
+    if (-not $isNew) {
+        # same version number: the content may still differ (a small fix)
+        $self = $global:selfPath
+        if ($self -and (Test-Path -LiteralPath $self)) {
+            $old = [IO.File]::ReadAllText($self)
+            if ($old.TrimEnd() -ne $latest.Text.TrimEnd()) { $isNew = $true }
+        }
+        if (-not $isNew) {
+            if ($force) { Show-Notice @('The app is up to date.', ('Version ' + $cur)) 'Green' }
+            return $false
+        }
+    }
+    $vTxt = $latest.Ver
+    if (-not $vTxt) { $vTxt = 'newer' }
+    if (-not (Confirm-Update 'A new version of the app is available' ('you have ' + $cur + '   -   new: ' + $vTxt) 'Update')) { return $false }
+    $self = $global:selfPath
+    if (-not $self -or -not (Test-Path -LiteralPath $self)) {
+        Show-Notice @('Cannot find start.bat itself.', 'Put it back next to this window and try again.') 'Red'
+        return $false
+    }
+    try {
+        $bak = $self + '.bak'
+        [IO.File]::WriteAllText($bak, [IO.File]::ReadAllText($self), (New-Object Text.UTF8Encoding $false))
+        # write next to it first, then swap, so a failed download never leaves a half file
+        $tmpNew = $self + '.new'
+        [IO.File]::WriteAllText($tmpNew, $latest.Text, (New-Object Text.UTF8Encoding $false))
+        Move-Item -LiteralPath $tmpNew -Destination $self -Force
+        Show-Notice @('The app was updated.', ('Version ' + $vTxt), '', 'Start it again to use the new version.', '(The old file is saved as start.bat.bak)') 'Green'
+        return $true
+    } catch {
+        Show-Notice @('The update failed:', $_.Exception.Message) 'Red'
+        return $false
+    }
 }
 
 # --- kiwix-tools: find, install, update ---
@@ -840,15 +993,27 @@ function Install-Kiwix($k, $destDir, $verb) {
         Stop-Wiki
         $global:sz = ''
         Draw-Loading ('Downloading kiwix-tools ' + $k.Ver) 'connecting...' 0
-        Download-File ('https://download.kiwix.org/release/kiwix-tools/' + $k.File) $zip ('Downloading kiwix-tools ' + $k.Ver) (25MB) $false
-        Draw-Loading 'Unpacking' 'please wait' 0.85
+        if (-not (Download-File ('https://download.kiwix.org/release/kiwix-tools/' + $k.File) $zip ('Downloading kiwix-tools ' + $k.Ver) (25MB) $false)) {
+            Show-Notice @('The download was cancelled.', 'Nothing was changed.') 'Yellow'
+            return $false
+        }
+        Draw-Loading 'Unpacking' 'please wait' 0.5
         if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force }
-        Expand-Archive -Path $zip -DestinationPath $tmp -Force
+        if (-not (Expand-ZipCancelable $zip $tmp 'Unpacking')) {
+            if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+            Clear-Host
+            $global:sz = ''
+            return $false
+        }
         $nx = Get-ChildItem $tmp -Recurse -Filter 'kiwix-serve.exe' | Select-Object -First 1
         if (-not $nx) { throw 'kiwix-serve.exe was not found in the zip.' }
         Draw-Loading 'Installing' 'kiwix-tools' 0.95
         if (-not (Test-Path $destDir)) { New-Item -ItemType Directory -Path $destDir -Force | Out-Null }
-        Copy-Item -Path (Join-Path $nx.DirectoryName '*') -Destination $destDir -Recurse -Force
+        if (-not (Copy-TreeCancelable $nx.DirectoryName $destDir 'Installing')) {
+            Clear-Host
+            $global:sz = ''
+            return $false
+        }
         Set-Content -Path (Join-Path $root '.kiwix-installed') -Value $k.Ver
         Draw-Loading 'Done' ('kiwix-tools ' + $k.Ver) 1
         Start-Sleep -Seconds 1
@@ -1009,7 +1174,10 @@ function Save-Zim($z) {
     try {
         $global:sz = ''
         Draw-Loading 'Downloading wiki' 'connecting...' 0
-        Download-File $z.Url ($dest + '.part') 'Downloading wiki' $size $true
+        if (-not (Download-File $z.Url ($dest + '.part') 'Downloading wiki' $size $true)) {
+            Show-Notice @('The download was cancelled.', 'Start it again and it continues from where it stopped.') 'Yellow'
+            return
+        }
         Move-Item -LiteralPath ($dest + '.part') -Destination $dest -Force
         Clear-Host
         $global:sz = ''
@@ -3147,12 +3315,13 @@ while ($true) {
     } else { Write-Host '' }
     Write-Host ''
     [Console]::CursorVisible = $false
-    $h = $n + 10
+    $h = $n + 12
     1..$h | ForEach-Object { Write-Host '' }
     $top = [Console]::CursorTop - $h
     $w = $global:cw
     $keySegs = @(@(($up + '/' + $down), 'move'), @('Enter', 'run'), @('C', 'ctx'), @('F', 'profile'), @('Z', 'wikis'), @('L', 'unlock'), @('U', 'update'), @('Esc', 'quit'))
     $keySegs2 = @(@('A', 'agent'), @('T', 'tools'), @('W', 'wiki'), @('D', 'docs'), @('K', 'cache'), @('H', 'history'), @('E', 'encrypt'), @('N', 'clean'))
+    $supportUrl = 'https://t.me/GrayOw1'
 
     function Draw-Menu {
         [Console]::SetCursorPosition(0, $top)
@@ -3171,6 +3340,17 @@ while ($true) {
         Write-Host (''.PadRight($w))
         Write-KeyHint $keySegs $w
         Write-KeyHint $keySegs2 $w
+        # Support button: orange, the S key sits right next to it (keyboard only)
+        $supTxt = ' Support '
+        $pad = '  '
+        $supW = $pad.Length * 2 + $supTxt.Length + 2
+        $supX = [math]::Max(0, [math]::Floor(($w - $supW) / 2))
+        Write-Host (' ' * $supX) -NoNewline
+        Write-Host 'S ' -NoNewline -ForegroundColor Yellow
+        Write-Host $pad -NoNewline -ForegroundColor Black -BackgroundColor DarkYellow
+        Write-Host $supTxt -NoNewline -ForegroundColor Black -BackgroundColor DarkYellow
+        Write-Host $pad -NoNewline -ForegroundColor Black -BackgroundColor DarkYellow
+        Write-Host (''.PadRight([math]::Max(0, $w - $supX - $supW)))
         Write-Host (''.PadRight($w))
         Write-StatusRow $w
         $wmsg = ''
@@ -3248,6 +3428,7 @@ while ($true) {
                 $action = 'resize'
             }
             'U'         { $action = 'update' }
+            'S'         { Start-Process $supportUrl }
             'Escape'    { [Console]::CursorVisible = $true; Invoke-Cleanup; Clear-Host; exit 0 }
         }
     }
@@ -3261,6 +3442,10 @@ while ($true) {
 
     # update requested
     $needInfo = $true
+    Show-Header
+    Write-Host ''
+    # 1) the app itself (start.bat from the GitHub repo), 2) llama.cpp
+    if (Update-App $true) { Clear-Host; $global:sz = ''; continue }
     Show-Header
     Write-Host ''
     $localZip = Get-ChildItem $root -Filter 'llama-*-bin-win-vulkan-x64.zip' | Select-Object -First 1
