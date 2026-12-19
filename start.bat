@@ -8,7 +8,7 @@ $ErrorActionPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $root = (Get-Location).Path
 # The app's own version and the place it updates itself from
-$global:appVersion = '1.0'
+$global:appVersion = '2'
 $global:appRepoRaw = 'https://raw.githubusercontent.com/kof-huskai/usb-ai/main/start.bat'
 $global:selfPath = Join-Path $root 'start.bat'
 if (-not (Test-Path -LiteralPath $global:selfPath)) {
@@ -3340,14 +3340,15 @@ while ($true) {
         Write-Host (''.PadRight($w))
         Write-KeyHint $keySegs $w
         Write-KeyHint $keySegs2 $w
-        # Support button: orange, the S key sits right next to it (keyboard only)
+        # Support button: orange background, the S key inside it with a gap
         $supTxt = ' Support '
         $pad = '  '
         $supW = $pad.Length * 2 + $supTxt.Length + 2
         $supX = [math]::Max(0, [math]::Floor(($w - $supW) / 2))
         Write-Host (' ' * $supX) -NoNewline
-        Write-Host 'S ' -NoNewline -ForegroundColor Yellow
         Write-Host $pad -NoNewline -ForegroundColor Black -BackgroundColor DarkYellow
+        Write-Host 'S' -NoNewline -ForegroundColor Black -BackgroundColor DarkYellow
+        Write-Host ' ' -NoNewline -ForegroundColor Black -BackgroundColor DarkYellow
         Write-Host $supTxt -NoNewline -ForegroundColor Black -BackgroundColor DarkYellow
         Write-Host $pad -NoNewline -ForegroundColor Black -BackgroundColor DarkYellow
         Write-Host (''.PadRight([math]::Max(0, $w - $supX - $supW)))
