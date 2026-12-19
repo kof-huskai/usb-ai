@@ -8,7 +8,7 @@ $ErrorActionPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $root = (Get-Location).Path
 # The app's own version and the place it updates itself from
-$global:appVersion = '2'
+$global:appVersion = '2.1'
 $global:appRepoRaw = 'https://raw.githubusercontent.com/kof-huskai/usb-ai/main/start.bat'
 $global:selfPath = Join-Path $root 'start.bat'
 if (-not (Test-Path -LiteralPath $global:selfPath)) {
@@ -906,7 +906,8 @@ function Get-AppLatest {
         return [pscustomobject]@{ Ver = $ver; Text = $txt }
     } catch { return $null }
 }
-function Update-App($force) {
+# $force: the user pressed U (always asks). $silent: at startup, only when the repo has a NEWER version.
+function Update-App($force, $silent) {
     $latest = Get-AppLatest
     if (-not $latest) {
         if ($force) { Show-Notice @('Could not reach GitHub.', 'No internet, or the repo is not reachable.') 'Yellow' }
@@ -915,21 +916,23 @@ function Update-App($force) {
     $cur = $global:appVersion
     $isNew = $false
     if ($latest.Ver -and ([version]$latest.Ver -gt [version]$cur)) { $isNew = $true }
-    if (-not $isNew) {
+    if (-not $isNew -and -not $silent) {
         # same version number: the content may still differ (a small fix)
         $self = $global:selfPath
         if ($self -and (Test-Path -LiteralPath $self)) {
             $old = [IO.File]::ReadAllText($self)
             if ($old.TrimEnd() -ne $latest.Text.TrimEnd()) { $isNew = $true }
         }
-        if (-not $isNew) {
-            if ($force) { Show-Notice @('The app is up to date.', ('Version ' + $cur)) 'Green' }
-            return $false
-        }
+    }
+    if (-not $isNew) {
+        if ($force) { Show-Notice @('The app is up to date.', ('Version ' + $cur)) 'Green' }
+        return $false
     }
     $vTxt = $latest.Ver
     if (-not $vTxt) { $vTxt = 'newer' }
-    if (-not (Confirm-Update 'A new version of the app is available' ('you have ' + $cur + '   -   new: ' + $vTxt) 'Update')) { return $false }
+    if (-not $silent) {
+        if (-not (Confirm-Update 'A new version of the app is available' ('you have ' + $cur + '   -   new: ' + $vTxt) 'Update')) { return $false }
+    }
     $self = $global:selfPath
     if (-not $self -or -not (Test-Path -LiteralPath $self)) {
         Show-Notice @('Cannot find start.bat itself.', 'Put it back next to this window and try again.') 'Red'
@@ -942,7 +945,11 @@ function Update-App($force) {
         $tmpNew = $self + '.new'
         [IO.File]::WriteAllText($tmpNew, $latest.Text, (New-Object Text.UTF8Encoding $false))
         Move-Item -LiteralPath $tmpNew -Destination $self -Force
-        Show-Notice @('The app was updated.', ('Version ' + $vTxt), '', 'Start it again to use the new version.', '(The old file is saved as start.bat.bak)') 'Green'
+        # the new version is in place: drop older backups (this one and any leftover)
+        foreach ($b in @(Get-ChildItem (Split-Path -Parent $self) -Filter ((Split-Path -Leaf $self) + '.bak*') -ErrorAction SilentlyContinue)) {
+            try { if ($b.LastWriteTime -lt (Get-Date).AddMinutes(-1)) { Remove-Item -LiteralPath $b.FullName -Force -ErrorAction SilentlyContinue } } catch {}
+        }
+        Show-Notice @('The app was updated.', ('Version ' + $vTxt), '', 'Start it again to use the new version.') 'Green'
         return $true
     } catch {
         Show-Notice @('The update failed:', $_.Exception.Message) 'Red'
@@ -3098,7 +3105,20 @@ $needInfo = $true
 $autoTried = $false
 $kiwixTried = $false
 $wikiInit = $global:settingsHasWiki
+$appAutoTried = $false
 while ($true) {  # outer loop: back to the model menu after the server stops
+# --- the app updates itself at startup (only when the repo has a newer version) ---
+if (-not $appAutoTried) {
+    $appAutoTried = $true
+    Draw-Loading 'Checking for app updates' 'the GitHub repo' 0.5
+    if (Update-App $false $true) {
+        Show-Notice @('The app was updated from GitHub.', '', 'Close this window and start again to use the new version.') 'Green'
+        [Console]::CursorVisible = $true
+        Invoke-Cleanup
+        Clear-Host
+        exit 0
+    }
+}
 # --- Hardware ---
 # Memory that can really be used right now: RAM that is free or only holds cache, and free (not total) VRAM.
 function Get-AvailRam {
@@ -3446,7 +3466,7 @@ while ($true) {
     Show-Header
     Write-Host ''
     # 1) the app itself (start.bat from the GitHub repo), 2) llama.cpp
-    if (Update-App $true) { Clear-Host; $global:sz = ''; continue }
+    if (Update-App $true $false) { Clear-Host; $global:sz = ''; continue }
     Show-Header
     Write-Host ''
     $localZip = Get-ChildItem $root -Filter 'llama-*-bin-win-vulkan-x64.zip' | Select-Object -First 1
